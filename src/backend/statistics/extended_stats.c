@@ -18,21 +18,26 @@
 
 #include "access/detoast.h"
 #include "access/genam.h"
+#include "access/stratnum.h"
 #include "access/htup_details.h"
 #include "access/table.h"
 #include "catalog/indexing.h"
 #include "catalog/pg_statistic_ext.h"
 #include "catalog/pg_statistic_ext_data.h"
+#include "catalog/pg_type.h"
 #include "commands/defrem.h"
 #include "commands/progress.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
+#include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
+#include "optimizer/pathnode.h"
 #include "parser/parsetree.h"
 #include "pgstat.h"
 #include "postmaster/autovacuum.h"
 #include "rewrite/rewriteHandler.h"
+#include "rewrite/rewriteManip.h"
 #include "statistics/extended_stats_internal.h"
 #include "statistics/statistics.h"
 #include "utils/acl.h"
@@ -46,6 +51,9 @@
 #include "utils/rel.h"
 #include "utils/selfuncs.h"
 #include "utils/syscache.h"
+
+/* GUC parameter */
+bool		enable_join_extended_stats = true;
 
 /*
  * To avoid consuming too much memory during analysis and/or too much space
@@ -99,6 +107,8 @@ static AnlExprData *build_expr_data(List *exprs, int stattarget);
 static StatsBuildData *make_build_data(Relation rel, StatExtEntry *stat,
 									   int numrows, HeapTuple *rows,
 									   VacAttrStats **stats, int stattarget);
+static bool stat_covers_expressions(StatisticExtInfo *stat, List *exprs,
+									Bitmapset **expr_idxs);
 
 static inline void
 report_ext_stats_not_computed(Relation onerel, StatExtEntry *stat)
@@ -2618,4 +2628,692 @@ make_build_data(Relation rel, StatExtEntry *stat, int numrows, HeapTuple *rows,
 	FreeExecutorState(estate);
 
 	return result;
+}
+
+/*
+ * statext_join_arg_relid
+ *		Get the relation referenced by one side of a join clause.
+ *
+ * Outer joins nulling the Vars are ignored, as the statistics describe the
+ * relation itself.  Child relations of partitionwise joins are accepted.
+ * Returns -1 unless exactly one such relation is referenced.
+ */
+int
+statext_join_arg_relid(PlannerInfo *root, Node *expr)
+{
+	return statext_join_relids_relid(root, pull_varnos(root, expr));
+}
+
+/*
+ * Is the relation a base relation, or a child of one?
+ */
+static bool
+statext_join_rel_ok(PlannerInfo *root, int relid)
+{
+	RelOptInfo *rel = find_base_rel_noerr(root, relid);
+
+	return (rel != NULL &&
+			(rel->reloptkind == RELOPT_BASEREL ||
+			 rel->reloptkind == RELOPT_OTHER_MEMBER_REL));
+}
+
+/*
+ * statext_join_relids_relid
+ *		The same as statext_join_arg_relid, for already known relids.
+ */
+int
+statext_join_relids_relid(PlannerInfo *root, Relids relids)
+{
+	int			relid;
+
+	if (!bms_get_singleton_member(relids, &relid))
+	{
+		Relids		baserelids = bms_difference(relids, root->outer_join_rels);
+		bool		single = bms_get_singleton_member(baserelids, &relid);
+
+		bms_free(baserelids);
+		if (!single)
+			return -1;
+	}
+
+	if (!statext_join_rel_ok(root, relid))
+		return -1;
+
+	return relid;
+}
+
+/*
+ * statext_join_arg_expr
+ *		Prepare one side of a join clause for matching to statistics.
+ *
+ * Strips binary-compatible relabeling (like examine_opclause_args), and
+ * nulling markers of outer joins, which the statistics expressions don't
+ * have.
+ */
+Node *
+statext_join_arg_expr(PlannerInfo *root, Node *expr)
+{
+	while (IsA(expr, RelabelType))
+		expr = (Node *) ((RelabelType *) expr)->arg;
+
+	if (!IsA(expr, Var) && !bms_is_empty(root->outer_join_rels))
+		expr = remove_nulling_relids(expr, root->outer_join_rels, NULL);
+
+	return expr;
+}
+
+/*
+ * statext_determine_join_restrictions
+ *		Get baserel restrictions covered by the statistics object.
+ *
+ * Returns the baserel RestrictInfos compatible with extended statistics and
+ * covered by the given statistics object.  When estimating a join, these let
+ * us calculate the conditional probability
+ *
+ *	P(join clauses | baserel restrictions)
+ *
+ * which should be a better estimate than just P(join clauses).
+ */
+static List *
+statext_determine_join_restrictions(PlannerInfo *root, RelOptInfo *rel,
+									StatisticExtInfo *info)
+{
+	ListCell   *lc;
+	List	   *conditions = NIL;
+
+	foreach(lc, rel->baserestrictinfo)
+	{
+		RestrictInfo *rinfo = (RestrictInfo *) lfirst(lc);
+		Bitmapset  *attnums = NULL;
+		List	   *exprs = NIL;
+
+		if (!statext_is_compatible_clause(root, (Node *) rinfo, rel->relid,
+										  &attnums, &exprs))
+			continue;
+
+		if (!bms_is_subset(attnums, info->keys) ||
+			!stat_covers_expressions(info, exprs, NULL))
+			continue;
+
+		conditions = lappend(conditions, rinfo);
+	}
+
+	return conditions;
+}
+
+/*
+ * statext_find_matching_mcv
+ *		Search for an MCV statistics object covering all the given attributes
+ *		and expressions.
+ *
+ * We require the statistics object to cover all the join clauses of a pair of
+ * relations, which keeps the estimation simple.  Among the candidates, we
+ * prefer the one covering more baserel restrictions (allowing conditional
+ * probability), and then the smaller one, on the assumption that fewer
+ * columns mean the MCV represents a larger fraction of the data.  Only
+ * statistics built for the relation's inheritance mode can be loaded.
+ *
+ * On success, *conditions is set to the baserel restrictions covered by the
+ * chosen statistics object.
+ */
+static StatisticExtInfo *
+statext_find_matching_mcv(PlannerInfo *root, RelOptInfo *rel,
+						  Bitmapset *attnums, List *exprs, List **conditions)
+{
+	bool		inh = root->simple_rte_array[rel->relid]->inh;
+	ListCell   *l;
+	StatisticExtInfo *mcv = NULL;
+	List	   *mcv_conditions = NIL;
+
+	foreach(l, rel->statlist)
+	{
+		StatisticExtInfo *stat = (StatisticExtInfo *) lfirst(l);
+		List	   *stat_conditions;
+
+		if (stat->kind != STATS_EXT_MCV || stat->inherit != inh)
+			continue;
+
+		if (!bms_is_subset(attnums, stat->keys) ||
+			!stat_covers_expressions(stat, exprs, NULL))
+			continue;
+
+		stat_conditions = statext_determine_join_restrictions(root, rel, stat);
+
+		if (mcv == NULL ||
+			list_length(stat_conditions) > list_length(mcv_conditions) ||
+			(list_length(stat_conditions) == list_length(mcv_conditions) &&
+			 bms_num_members(stat->keys) + list_length(stat->exprs) <
+			 bms_num_members(mcv->keys) + list_length(mcv->exprs)))
+		{
+			mcv = stat;
+			mcv_conditions = stat_conditions;
+		}
+	}
+
+	*conditions = mcv_conditions;
+	return mcv;
+}
+
+/*
+ * statext_rel_has_join_mcv
+ *		Quick check whether a relation may have an MCV usable for a join.
+ */
+static bool
+statext_rel_has_join_mcv(PlannerInfo *root, int relid)
+{
+	RelOptInfo *rel = find_base_rel(root, relid);
+	bool		inh = root->simple_rte_array[relid]->inh;
+	ListCell   *lc;
+
+	foreach(lc, rel->statlist)
+	{
+		StatisticExtInfo *stat = (StatisticExtInfo *) lfirst(lc);
+
+		if (stat->kind == STATS_EXT_MCV && stat->inherit == inh)
+			return true;
+	}
+
+	return false;
+}
+
+/*
+ * statext_is_supported_join_clause
+ *		Check if a join clause may be estimated using extended statistics.
+ *
+ * Only equality clauses (Expr = Expr) are supported, each side referencing
+ * exactly one relation, and different relations on each side.  On success,
+ * *relids is set to the two relations.
+ *
+ * As a cheap pre-check, at least one of the relations must have an MCV.
+ */
+static bool
+statext_is_supported_join_clause(PlannerInfo *root, Node *clause,
+								 Bitmapset **relids)
+{
+	RestrictInfo *rinfo;
+	OpExpr	   *opclause;
+	int			relid1,
+				relid2;
+	ListCell   *lc;
+
+	if (!IsA(clause, RestrictInfo))
+		return false;
+
+	rinfo = (RestrictInfo *) clause;
+	clause = (Node *) rinfo->clause;
+
+	if (rinfo->pseudoconstant || rinfo->num_base_rels != 2 ||
+		!is_opclause(clause) || list_length(((OpExpr *) clause)->args) != 2)
+		return false;
+
+	opclause = (OpExpr *) clause;
+
+	/* each side references a single relation, different ones */
+	relid1 = statext_join_relids_relid(root, rinfo->left_relids);
+	relid2 = statext_join_relids_relid(root, rinfo->right_relids);
+	if (relid1 < 0 || relid2 < 0 || relid1 == relid2)
+		return false;
+
+	if (!statext_rel_has_join_mcv(root, relid1) &&
+		!statext_rel_has_join_mcv(root, relid2))
+		return false;
+
+	/* no extended statistics on system attributes */
+	foreach(lc, opclause->args)
+	{
+		Node	   *expr = (Node *) lfirst(lc);
+
+		while (IsA(expr, RelabelType))
+			expr = (Node *) ((RelabelType *) expr)->arg;
+
+		if (IsA(expr, Var) &&
+			!AttrNumberIsForUserDefinedAttr(((Var *) expr)->varattno))
+			return false;
+	}
+
+	if (get_oprjoin(opclause->opno) != F_EQJOINSEL)
+		return false;
+
+	*relids = bms_add_member(bms_make_singleton(relid1), relid2);
+	return true;
+}
+
+/*
+ * A pair of joined relations, with the join clauses between them.
+ */
+typedef struct JoinPairInfo
+{
+	Bitmapset  *rels;			/* the two joined relations */
+	List	   *clauses;		/* join clauses (OpExpr, no RestrictInfo) */
+	Bitmapset  *clause_idxs;	/* positions of the clauses in the input list */
+} JoinPairInfo;
+
+/*
+ * statext_build_ec_pair
+ *		Build a join pair from the clauses derived from equivalence classes.
+ *
+ * Join clauses generated from equivalence classes reference some member of
+ * the class on each side of the join, picked depending on the order of the
+ * members and the join order.  As all the members on one side are known to
+ * be equal, we're free to pick any of them.  So we pick a single pair of
+ * relations, one on each side, having members in as many of the classes as
+ * possible, and build the join clauses from those members.  That makes the
+ * estimate independent of how the query was written, and lets one pair of
+ * statistics objects cover all the classes.
+ *
+ * Returns false if there are not at least two classes to combine.  Otherwise
+ * fills *pair and sets *taken to the positions of the clauses it replaces.
+ */
+static bool
+statext_build_ec_pair(PlannerInfo *root, List *clauses,
+					  SpecialJoinInfo *sjinfo, Bitmapset *estimatedclauses,
+					  JoinPairInfo *pair, Bitmapset **taken)
+{
+	List	   *ecs = NIL;
+	List	   *ec_idxs = NIL;
+	ListCell   *lc;
+	int			best_rel1 = -1,
+				best_rel2 = -1,
+				best_count = 1;
+	int			r1,
+				r2;
+
+	/* only plain inner joins, where both sides are the input relations */
+	if (sjinfo->jointype != JOIN_INNER || sjinfo->ojrelid != 0)
+		return false;
+
+	/* collect the classes, and the positions of their clauses */
+	foreach(lc, clauses)
+	{
+		RestrictInfo *rinfo = (RestrictInfo *) lfirst(lc);
+		EquivalenceClass *ec;
+		ListCell   *lc2;
+		int			pos;
+
+		if (!IsA(rinfo, RestrictInfo) ||
+			bms_is_member(foreach_current_index(lc), estimatedclauses))
+			continue;
+
+		ec = rinfo->parent_ec;
+		if (ec == NULL || ec->ec_has_volatile || ec->ec_has_const ||
+			ec->ec_opfamilies == NIL)
+			continue;
+
+		pos = -1;
+		foreach(lc2, ecs)
+		{
+			if (lfirst(lc2) == ec)
+			{
+				pos = foreach_current_index(lc2);
+				break;
+			}
+		}
+		if (pos < 0)
+		{
+			ecs = lappend(ecs, ec);
+			ec_idxs = lappend(ec_idxs, NULL);
+			pos = list_length(ecs) - 1;
+		}
+
+		lfirst(list_nth_cell(ec_idxs, pos)) =
+			bms_add_member(list_nth(ec_idxs, pos), foreach_current_index(lc));
+	}
+
+	if (list_length(ecs) < 2)
+		return false;
+
+	/* find the pair of relations with members in the most classes */
+	r1 = -1;
+	while ((r1 = bms_next_member(sjinfo->min_lefthand, r1)) >= 0)
+	{
+		if (!statext_join_rel_ok(root, r1) ||
+			!statext_rel_has_join_mcv(root, r1))
+			continue;
+
+		r2 = -1;
+		while ((r2 = bms_next_member(sjinfo->min_righthand, r2)) >= 0)
+		{
+			int			count = 0;
+
+			if (!statext_join_rel_ok(root, r2) ||
+				!statext_rel_has_join_mcv(root, r2))
+				continue;
+
+			foreach(lc, ecs)
+			{
+				EquivalenceClass *ec = (EquivalenceClass *) lfirst(lc);
+
+				if (bms_is_member(r1, ec->ec_relids) &&
+					bms_is_member(r2, ec->ec_relids))
+					count++;
+			}
+
+			if (count > best_count)
+			{
+				best_rel1 = r1;
+				best_rel2 = r2;
+				best_count = count;
+			}
+		}
+	}
+
+	if (best_rel1 < 0)
+		return false;
+
+	/* build the join clauses from the members of the two relations */
+	memset(pair, 0, sizeof(JoinPairInfo));
+	*taken = NULL;
+
+	foreach(lc, ecs)
+	{
+		EquivalenceClass *ec = (EquivalenceClass *) lfirst(lc);
+		EquivalenceMember *em1 = NULL,
+				   *em2 = NULL;
+		Oid			opno = InvalidOid;
+		ListCell   *lc2;
+
+		foreach(lc2, ec->ec_members)
+		{
+			EquivalenceMember *em = (EquivalenceMember *) lfirst(lc2);
+			int			relid;
+
+			if (em->em_is_const)
+				continue;
+
+			relid = statext_join_relids_relid(root, em->em_relids);
+			if (relid == best_rel1 && em1 == NULL)
+				em1 = em;
+			else if (relid == best_rel2 && em2 == NULL)
+				em2 = em;
+		}
+
+		if (em1 == NULL || em2 == NULL)
+			continue;
+
+		foreach(lc2, ec->ec_opfamilies)
+		{
+			opno = get_opfamily_member(lfirst_oid(lc2), em1->em_datatype,
+									   em2->em_datatype, BTEqualStrategyNumber);
+			if (OidIsValid(opno))
+				break;
+		}
+
+		if (!OidIsValid(opno) || get_oprjoin(opno) != F_EQJOINSEL)
+			continue;
+
+		pair->clauses = lappend(pair->clauses,
+								make_opclause(opno, BOOLOID, false,
+											  copyObject(em1->em_expr),
+											  copyObject(em2->em_expr),
+											  InvalidOid, ec->ec_collation));
+		*taken = bms_add_members(*taken,
+								 list_nth(ec_idxs, foreach_current_index(lc)));
+	}
+
+	if (list_length(pair->clauses) < 2)
+	{
+		list_free_deep(pair->clauses);
+		bms_free(*taken);
+		return false;
+	}
+
+	pair->rels = bms_add_member(bms_make_singleton(best_rel1), best_rel2);
+	pair->clause_idxs = bms_copy(*taken);
+
+	return true;
+}
+
+/*
+ * statext_build_join_pairs
+ *		Group the supported, not yet estimated, join clauses by the pair of
+ *		relations they join.
+ *
+ * Returns NULL (and *npairs = 0) if there's nothing to estimate.
+ */
+static JoinPairInfo *
+statext_build_join_pairs(PlannerInfo *root, List *clauses,
+						 SpecialJoinInfo *sjinfo, Bitmapset *estimatedclauses,
+						 int *npairs)
+{
+	JoinPairInfo *info = NULL;
+	JoinPairInfo ecpair;
+	Bitmapset  *taken = NULL;
+	int			cnt = 0;
+	ListCell   *lc;
+
+	/* there can't be more pairs than clauses */
+	if (statext_build_ec_pair(root, clauses, sjinfo, estimatedclauses,
+							  &ecpair, &taken))
+	{
+		info = palloc0_array(JoinPairInfo, list_length(clauses));
+		info[cnt++] = ecpair;
+	}
+
+	foreach(lc, clauses)
+	{
+		int			listidx = foreach_current_index(lc);
+		Bitmapset  *relids;
+		int			i;
+
+		if (bms_is_member(listidx, estimatedclauses) ||
+			bms_is_member(listidx, taken))
+			continue;
+
+		if (!statext_is_supported_join_clause(root, (Node *) lfirst(lc),
+											  &relids))
+			continue;
+
+		if (info == NULL)
+			info = palloc0_array(JoinPairInfo, list_length(clauses));
+
+		for (i = 0; i < cnt; i++)
+		{
+			if (bms_equal(relids, info[i].rels))
+				break;
+		}
+
+		if (i == cnt)
+			info[cnt++].rels = relids;
+		else
+			bms_free(relids);
+
+		info[i].clauses = lappend(info[i].clauses,
+								  lfirst_node(RestrictInfo, lc)->clause);
+		info[i].clause_idxs = bms_add_member(info[i].clause_idxs, listidx);
+	}
+
+	bms_free(taken);
+
+	*npairs = cnt;
+	return info;
+}
+
+/*
+ * statext_pick_join_stats
+ *		Pick an extended statistics object covering one side (relation index
+ *		0 or 1) of the join clauses of a pair.
+ *
+ * Returns NULL if there's no suitable statistics object, or if the join
+ * operators might leak MCV values the user is not allowed to see.  Sets
+ * *conditions to the baserel restrictions covered by the statistics.
+ */
+static StatisticExtInfo *
+statext_pick_join_stats(PlannerInfo *root, JoinPairInfo *info,
+						RelOptInfo *rel, List **conditions)
+{
+	int			relid = rel->relid;
+	ListCell   *lc;
+	Bitmapset  *attnums = NULL;
+	List	   *exprs = NIL;
+	bool		leakproof = true;
+
+	*conditions = NIL;
+
+	if (!statext_rel_has_join_mcv(root, relid))
+		return NULL;
+
+	/* collect attnums of plain Vars and other expressions for this rel */
+	foreach(lc, info->clauses)
+	{
+		OpExpr	   *opclause = lfirst_node(OpExpr, lc);
+		ListCell   *lc2;
+
+		if (leakproof)
+			leakproof = get_func_leakproof(get_opcode(opclause->opno));
+
+		foreach(lc2, opclause->args)
+		{
+			Node	   *arg = (Node *) lfirst(lc2);
+
+			if (statext_join_arg_relid(root, arg) != relid)
+				continue;
+
+			arg = statext_join_arg_expr(root, arg);
+
+			if (IsA(arg, Var))
+			{
+				/* rejected by statext_is_supported_join_clause */
+				Assert(AttrNumberIsForUserDefinedAttr(((Var *) arg)->varattno));
+
+				attnums = bms_add_member(attnums, ((Var *) arg)->varattno);
+			}
+			else
+				exprs = lappend(exprs, arg);
+		}
+	}
+
+	/*
+	 * Matching the MCV items calls the join operators on the stored values,
+	 * so with a non-leakproof operator the user must be allowed to read all
+	 * rows of the columns involved.  See statext_is_compatible_clause.  (The
+	 * hash and equality functions used to match and group the items are not
+	 * checked, same as in eqjoinsel.)
+	 */
+	if (!leakproof)
+	{
+		Bitmapset  *cols;
+
+		cols = bms_offset_members(attnums,
+								  0 - FirstLowInvalidHeapAttributeNumber);
+		if (exprs != NIL)
+			pull_varattnos((Node *) exprs, relid, &cols);
+
+		if (!all_rows_selectable(root, relid, cols))
+			return NULL;
+	}
+
+	return statext_find_matching_mcv(root, rel, attnums, exprs, conditions);
+}
+
+/*
+ * statext_join_estimate
+ *		Estimate the join clauses of one pair of relations.
+ *
+ * Returns -1 if there are no suitable statistics.
+ */
+static Selectivity
+statext_join_estimate(PlannerInfo *root, JoinPairInfo *info,
+					  RelOptInfo *rel1, RelOptInfo *rel2)
+{
+	StatisticExtInfo *stat1;
+	StatisticExtInfo *stat2;
+	List	   *conditions1;
+	List	   *conditions2;
+	Selectivity sel = -1;
+
+	stat1 = statext_pick_join_stats(root, info, rel1, &conditions1);
+	stat2 = statext_pick_join_stats(root, info, rel2, &conditions2);
+
+	/*
+	 * A single join clause is only worth it with baserel restrictions covered
+	 * by the statistics; otherwise the per-column statistics describe it at
+	 * least as well.
+	 */
+	if (list_length(info->clauses) == 1 &&
+		conditions1 == NIL && conditions2 == NIL)
+		sel = -1;
+	else if (stat1 && stat2)
+		sel = mcv_combine_extended(root, rel1, rel2, stat1, stat2,
+								   conditions1, conditions2, info->clauses);
+	else
+		sel = -1;
+
+	list_free(conditions1);
+	list_free(conditions2);
+
+	return sel;
+}
+
+/*
+ * statext_clauselist_join_selectivity
+ *		Estimate join clauses using extended statistics.
+ *
+ * For each pair of joined relations we look for an extended MCV covering the
+ * join clauses on each side, and combine the two MCVs similarly to
+ * eqjoinsel_inner.  Estimated clauses are added to *estimatedclauses, the
+ * rest is left for the regular estimation.
+ *
+ * Returns 1.0 quickly when there's nothing to do, so callers don't need to
+ * check anything first.
+ */
+Selectivity
+statext_clauselist_join_selectivity(PlannerInfo *root, List *clauses,
+									int varRelid, SpecialJoinInfo *sjinfo,
+									Bitmapset **estimatedclauses)
+{
+	JoinPairInfo *info;
+	int			ninfo;
+	Selectivity s = 1.0;
+
+	if (!enable_join_extended_stats)
+		return 1.0;
+
+	/* evaluated as a restriction clause (see treat_as_join_clause) */
+	if (varRelid != 0 || sjinfo == NULL)
+		return 1.0;
+
+	/* we mimic eqjoinsel_inner, so semi/anti joins are not supported */
+	if (sjinfo->jointype != JOIN_INNER &&
+		sjinfo->jointype != JOIN_LEFT &&
+		sjinfo->jointype != JOIN_FULL)
+		return 1.0;
+
+	info = statext_build_join_pairs(root, clauses, sjinfo, *estimatedclauses,
+									&ninfo);
+
+	for (int i = 0; i < ninfo; i++)
+	{
+		int			relid1 = bms_next_member(info[i].rels, -1);
+		int			relid2 = bms_next_member(info[i].rels, relid1);
+		RelOptInfo *rel1 = find_base_rel(root, relid1);
+		RelOptInfo *rel2 = find_base_rel(root, relid2);
+		Selectivity sel;
+
+		/*
+		 * Join clauses may get estimated before the sizes of the relations
+		 * (e.g. by extract_restriction_or_clauses), when their restrictions
+		 * may not be final yet.  Leave those to the regular estimation.
+		 */
+		if (rel1->rows <= 0 || rel2->rows <= 0)
+			continue;
+
+		sel = statext_join_estimate(root, &info[i], rel1, rel2);
+		if (sel < 0)
+			continue;
+
+		s *= sel;
+		*estimatedclauses = bms_add_members(*estimatedclauses,
+											info[i].clause_idxs);
+	}
+
+	for (int i = 0; i < ninfo; i++)
+	{
+		bms_free(info[i].rels);
+		list_free(info[i].clauses);
+		bms_free(info[i].clause_idxs);
+	}
+	if (info)
+		pfree(info);
+
+	return s;
 }

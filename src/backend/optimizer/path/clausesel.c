@@ -130,12 +130,24 @@ clauselist_selectivity_ext(PlannerInfo *root,
 
 	/*
 	 * If there's exactly one clause, just go directly to
-	 * clause_selectivity_ext(). None of what we might do below is relevant.
+	 * clause_selectivity_ext(). None of what we might do below is relevant,
+	 * except for a single join clause: extended statistics may still improve
+	 * its estimate by considering the baserel restrictions.
 	 */
 	if (list_length(clauses) == 1)
+	{
+		if (use_extended_stats)
+		{
+			s1 = statext_clauselist_join_selectivity(root, clauses, varRelid,
+													 sjinfo, &estimatedclauses);
+			if (estimatedclauses != NULL)
+				return s1;
+		}
+
 		return clause_selectivity_ext(root, (Node *) linitial(clauses),
 									  varRelid, jointype, sjinfo,
 									  use_extended_stats);
+	}
 
 	/*
 	 * Determine if these clauses reference a single relation.  If so, and if
@@ -154,6 +166,14 @@ clauselist_selectivity_ext(PlannerInfo *root,
 											jointype, sjinfo, rel,
 											&estimatedclauses, false);
 	}
+
+	/*
+	 * Try applying extended statistics to join clauses.  This returns quickly
+	 * if there are no supported join clauses.
+	 */
+	if (use_extended_stats)
+		s1 *= statext_clauselist_join_selectivity(root, clauses, varRelid,
+												  sjinfo, &estimatedclauses);
 
 	/*
 	 * Apply normal selectivity estimates for remaining clauses. We'll be

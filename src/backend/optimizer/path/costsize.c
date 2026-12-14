@@ -5420,11 +5420,17 @@ compute_semi_anti_join_factors(PlannerInfo *root,
 	{
 		init_dummy_sjinfo(&norm_sjinfo, outerrel->relids, innerrel->relids);
 
-		nselec = clauselist_selectivity(root,
-										joinquals,
-										0,
-										JOIN_INNER,
-										&norm_sjinfo);
+		/*
+		 * Don't use extended statistics here, as they're not used for the
+		 * semi/anti join selectivity above either, and mixing the two
+		 * estimators would skew avgmatch.
+		 */
+		nselec = clauselist_selectivity_ext(root,
+											joinquals,
+											0,
+											JOIN_INNER,
+											&norm_sjinfo,
+											false);
 
 		/*
 		 * jselec can be interpreted as the fraction of outer-rel rows that

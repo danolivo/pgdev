@@ -98,6 +98,10 @@ extern MVNDistinct *statext_ndistinct_load(Oid mvoid, bool inh);
 extern MVDependencies *statext_dependencies_load(Oid mvoid, bool inh);
 extern MCVList *statext_mcv_load(Oid mvoid, bool inh);
 
+/* GUC parameters */
+extern PGDLLIMPORT bool enable_join_extended_stats;
+
+
 extern void BuildRelationExtStatistics(Relation onerel, bool inh, double totalrows,
 									   int numrows, HeapTuple *rows,
 									   int natts, VacAttrStats **vacattrstats);
@@ -152,5 +156,11 @@ extern bool import_attribute_statistics(Relation rel,
 										const NullableDatum *range_bounds_histogram);
 extern bool delete_attribute_statistics(Relation rel,
 										AttrNumber attnum, bool inherited);
+
+extern Selectivity statext_clauselist_join_selectivity(PlannerInfo *root,
+													   List *clauses,
+													   int varRelid,
+													   SpecialJoinInfo *sjinfo,
+													   Bitmapset **estimatedclauses);
 
 #endif							/* STATISTICS_H */

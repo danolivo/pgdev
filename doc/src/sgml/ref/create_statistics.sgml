@@ -185,9 +185,17 @@ CREATE STATISTICS [ [ IF NOT EXISTS ] <replaceable class="parameter">statistics_
   </para>
 
   <para>
-   Extended statistics are not currently used by the planner for selectivity
-   estimations made for table joins.  This limitation will likely be removed
-   in a future version of <productname>PostgreSQL</productname>.
+   The planner can also use <literal>mcv</literal> statistics to estimate
+   equality join clauses of inner and outer joins (but not semi-joins or
+   anti-joins), when statistics objects on both joined tables cover all the
+   equality clauses between them.  The restrictions on the joined tables
+   covered by the same statistics objects are taken into account, which helps
+   when they are correlated with the join keys; a single join clause is only
+   estimated this way when there are such restrictions.  This does not apply
+   to the joins of individual partitions in a partitionwise join unless the
+   partitions have their own statistics objects.  Other kinds of extended
+   statistics are not used for join estimates.  Using extended statistics
+   for joins can be disabled with <xref linkend="guc-enable-join-extended-stats"/>.
   </para>
  </refsect1>
 

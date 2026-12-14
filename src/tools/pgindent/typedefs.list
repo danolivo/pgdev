@@ -1404,6 +1404,7 @@ JoinCostWorkspace
 JoinDomain
 JoinExpr
 JoinHashEntry
+JoinPairInfo
 JoinPath
 JoinPathExtraData
 JoinState
@@ -1732,6 +1733,10 @@ Material
 MaterialInstrumentation
 MaterialPath
 MaterialState
+McvJoinClauses
+McvJoinData
+McvJoinKeys
+McvJoinSide
 MdPathStr
 MdfdVec
 Memoize

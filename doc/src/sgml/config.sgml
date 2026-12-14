@@ -6093,6 +6093,23 @@ ANY <replaceable class="parameter">num_sync</replaceable> ( <replaceable class="
       </listitem>
      </varlistentry>
 
+     <varlistentry id="guc-enable-join-extended-stats" xreflabel="enable_join_extended_stats">
+      <term><varname>enable_join_extended_stats</varname> (<type>boolean</type>)
+      <indexterm>
+       <primary><varname>enable_join_extended_stats</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Enables or disables the query planner's use of extended statistics
+        (<literal>mcv</literal> lists) to estimate join clauses, see
+        <xref linkend="sql-createstatistics"/>.  When disabled, extended
+        statistics are only used for restrictions on individual tables.
+        The default is <literal>on</literal>.
+       </para>
+      </listitem>
+     </varlistentry>
+
      <varlistentry id="guc-enable-material" xreflabel="enable_material">
       <term><varname>enable_material</varname> (<type>boolean</type>)
       <indexterm>

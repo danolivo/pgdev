@@ -141,4 +141,17 @@ extern Selectivity mcv_clause_selectivity_or(PlannerInfo *root,
 											 Selectivity *overlap_basesel,
 											 Selectivity *totalsel);
 
+/* join estimation */
+extern int	statext_join_arg_relid(PlannerInfo *root, Node *expr);
+extern int	statext_join_relids_relid(PlannerInfo *root, Relids relids);
+extern Node *statext_join_arg_expr(PlannerInfo *root, Node *expr);
+extern Selectivity mcv_combine_extended(PlannerInfo *root,
+										RelOptInfo *rel1,
+										RelOptInfo *rel2,
+										StatisticExtInfo *stat1,
+										StatisticExtInfo *stat2,
+										List *conditions1,
+										List *conditions2,
+										List *clauses);
+
 #endif							/* EXTENDED_STATS_INTERNAL_H */
