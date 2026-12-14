@@ -555,6 +555,7 @@ build_column_frequencies(SortItem *groups, int ngroups,
 MCVList *
 statext_mcv_load(Oid mvoid, bool inh)
 {
+	bytea	   *data;
 	MCVList    *result;
 	bool		isnull;
 	Datum		mcvlist;
@@ -572,7 +573,12 @@ statext_mcv_load(Oid mvoid, bool inh)
 			 "requested statistics kind \"%c\" is not yet built for statistics object %u",
 			 STATS_EXT_MCV, mvoid);
 
-	result = statext_mcv_deserialize(DatumGetByteaP(mcvlist));
+	data = DatumGetByteaP(mcvlist);
+	result = statext_mcv_deserialize(data);
+
+	/* the deserialized list is a copy, so free a detoasted value */
+	if ((Pointer) data != DatumGetPointer(mcvlist))
+		pfree(data);
 
 	ReleaseSysCache(htup);
 
