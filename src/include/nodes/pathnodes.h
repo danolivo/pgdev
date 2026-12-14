@@ -402,6 +402,9 @@ struct PlannerInfo
 	List	   *join_rel_list;
 	struct HTAB *join_rel_hash pg_node_attr(read_write_ignore);
 
+	/* join estimates using extended statistics, see statext_join_estimate */
+	struct HTAB *ext_join_memo pg_node_attr(read_write_ignore);
+
 	/*
 	 * When doing a dynamic-programming-style join search, join_rel_level[k]
 	 * is a list of all join-relation RelOptInfos of level k, and
@@ -1533,6 +1536,9 @@ typedef struct StatisticExtInfo
 
 	/* expressions */
 	List	   *exprs;
+
+	/* data cached for join estimation, see statext_join_cache() */
+	struct StatExtJoinCache *join_cache pg_node_attr(read_write_ignore);
 } StatisticExtInfo;
 
 /*

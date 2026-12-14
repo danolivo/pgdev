@@ -2370,6 +2370,24 @@ error:
  */
 
 /*
+ * mcv_join_restrictions_bitmap
+ *		Mark the MCV items satisfying the baserel restrictions.
+ */
+bool *
+mcv_join_restrictions_bitmap(PlannerInfo *root, StatisticExtInfo *stat,
+							 MCVList *mcv, List *conditions)
+{
+	return mcv_get_match_bitmap(root, conditions, stat->keys, stat->exprs,
+								mcv, false);
+}
+
+/*
+ * Number of MCV groups (both sides together) from which we match them using
+ * a hash table, if the operators allow it.
+ */
+#define MCV_JOIN_HASH_THRESHOLD 200
+
+/*
  * The join clauses between two sides of the join.
  */
 typedef struct McvJoinClauses
@@ -2378,6 +2396,9 @@ typedef struct McvJoinClauses
 	OpExpr	  **opexprs;		/* the clauses */
 	FmgrInfo   *eqprocs;		/* equality operator functions */
 	bool	   *reverse;		/* side 1 is the operator's right argument */
+	int			hashable;		/* -1 unknown, 0 no, 1 yes */
+	FmgrInfo   *hashprocs1;		/* hash functions for side 1 */
+	FmgrInfo   *hashprocs2;		/* hash functions for side 2 */
 } McvJoinClauses;
 
 /*
@@ -2418,6 +2439,9 @@ mcv_join_clauses_init(McvJoinClauses *jc, int nclauses)
 	jc->opexprs = palloc_array(OpExpr *, nclauses);
 	jc->eqprocs = palloc_array(FmgrInfo, nclauses);
 	jc->reverse = palloc_array(bool, nclauses);
+	jc->hashable = -1;
+	jc->hashprocs1 = NULL;
+	jc->hashprocs2 = NULL;
 }
 
 static void
@@ -2430,12 +2454,50 @@ mcv_join_clause_add(McvJoinClauses *jc, OpExpr *opexpr, bool reverse)
 	jc->reverse[idx] = reverse;
 }
 
+/*
+ * Look up the hash functions of all the join operators, if they have them.
+ * Like eqjoinsel, we need the _ext variant to check container types.
+ */
+static bool
+mcv_join_clauses_hashable(McvJoinClauses *jc)
+{
+	if (jc->hashable >= 0)
+		return (jc->hashable == 1);
+
+	jc->hashable = 0;
+	jc->hashprocs1 = palloc_array(FmgrInfo, jc->nclauses);
+	jc->hashprocs2 = palloc_array(FmgrInfo, jc->nclauses);
+
+	for (int k = 0; k < jc->nclauses; k++)
+	{
+		OpExpr	   *opexpr = jc->opexprs[k];
+		RegProcedure lhs_hash,
+					rhs_hash;
+
+		if (!get_op_hash_functions_ext(opexpr->opno,
+									   exprType(linitial(opexpr->args)),
+									   &lhs_hash, &rhs_hash))
+			return false;
+
+		fmgr_info(jc->reverse[k] ? rhs_hash : lhs_hash, &jc->hashprocs1[k]);
+		fmgr_info(jc->reverse[k] ? lhs_hash : rhs_hash, &jc->hashprocs2[k]);
+	}
+
+	jc->hashable = 1;
+	return true;
+}
+
 static void
 mcv_join_clauses_free(McvJoinClauses *jc)
 {
 	pfree(jc->opexprs);
 	pfree(jc->eqprocs);
 	pfree(jc->reverse);
+	if (jc->hashprocs1)
+	{
+		pfree(jc->hashprocs1);
+		pfree(jc->hashprocs2);
+	}
 }
 
 /*
@@ -2623,11 +2685,28 @@ mcv_join_keys_match(McvJoinClauses *jc, Datum *v1, Datum *v2)
 	return true;
 }
 
+static inline uint32
+mcv_join_keys_hash(McvJoinClauses *jc, FmgrInfo *hashprocs, Datum *values)
+{
+	uint32		hash = 0;
+
+	for (int k = 0; k < jc->nclauses; k++)
+		hash = hash_combine(hash,
+							DatumGetUInt32(FunctionCall1Coll(&hashprocs[k],
+															 jc->opexprs[k]->inputcollid,
+															 values[k])));
+
+	return hash;
+}
+
 /*
  * mcv_join_match
  *		Find matching groups of two MCV lists, set the match flags, and return
  *		the sum of frequency products of the matching pairs.  *nmatches is set
  *		to the number of matching pairs.
+ *
+ * With many groups and hashable operators, we hash the second list instead
+ * of comparing all pairs.
  */
 static double
 mcv_join_match(McvJoinClauses *jc, McvJoinKeys *keys1, McvJoinKeys *keys2,
@@ -2637,19 +2716,66 @@ mcv_join_match(McvJoinClauses *jc, McvJoinKeys *keys1, McvJoinKeys *keys2,
 
 	*nmatches = 0;
 
-	for (int i = 0; i < keys1->ngroups; i++)
+	if (keys1->ngroups + keys2->ngroups >= MCV_JOIN_HASH_THRESHOLD &&
+		mcv_join_clauses_hashable(jc))
 	{
-		Datum	   *v1 = &keys1->values[i * keys1->nkeys];
+		uint32		nbuckets = pg_nextpower2_32(Max(keys2->ngroups, 1));
+		int		   *buckets = palloc_array(int, nbuckets);
+		int		   *next = palloc_array(int, Max(keys2->ngroups, 1));
+		uint32	   *hashes = palloc_array(uint32, Max(keys2->ngroups, 1));
+
+		for (uint32 b = 0; b < nbuckets; b++)
+			buckets[b] = -1;
 
 		for (int j = 0; j < keys2->ngroups; j++)
 		{
-			if (!mcv_join_keys_match(jc, v1,
-									 &keys2->values[j * keys2->nkeys]))
-				continue;
+			uint32		b;
 
-			matches1[i] = matches2[j] = true;
-			s += keys1->freqs[i] * keys2->freqs[j];
-			(*nmatches)++;
+			hashes[j] = mcv_join_keys_hash(jc, jc->hashprocs2,
+										   &keys2->values[j * keys2->nkeys]);
+			b = hashes[j] & (nbuckets - 1);
+			next[j] = buckets[b];
+			buckets[b] = j;
+		}
+
+		for (int i = 0; i < keys1->ngroups; i++)
+		{
+			Datum	   *v1 = &keys1->values[i * keys1->nkeys];
+			uint32		hash = mcv_join_keys_hash(jc, jc->hashprocs1, v1);
+
+			for (int j = buckets[hash & (nbuckets - 1)]; j >= 0; j = next[j])
+			{
+				if (hashes[j] != hash ||
+					!mcv_join_keys_match(jc, v1,
+										 &keys2->values[j * keys2->nkeys]))
+					continue;
+
+				matches1[i] = matches2[j] = true;
+				s += keys1->freqs[i] * keys2->freqs[j];
+				(*nmatches)++;
+			}
+		}
+
+		pfree(buckets);
+		pfree(next);
+		pfree(hashes);
+	}
+	else
+	{
+		for (int i = 0; i < keys1->ngroups; i++)
+		{
+			Datum	   *v1 = &keys1->values[i * keys1->nkeys];
+
+			for (int j = 0; j < keys2->ngroups; j++)
+			{
+				if (!mcv_join_keys_match(jc, v1,
+										 &keys2->values[j * keys2->nkeys]))
+					continue;
+
+				matches1[i] = matches2[j] = true;
+				s += keys1->freqs[i] * keys2->freqs[j];
+				(*nmatches)++;
+			}
 		}
 	}
 
@@ -2792,58 +2918,19 @@ mcv_join_nullfrac(PlannerInfo *root, List *exprs)
 }
 
 /*
- * The MCV list of a statistics object, the items satisfying the baserel
- * restrictions covered by it, and the selectivity of the restrictions.
- */
-typedef struct McvJoinData
-{
-	MCVList    *mcv;
-	bool	   *cmatches;		/* NULL if no restrictions */
-	double		csel;
-} McvJoinData;
-
-static void
-mcv_join_load(PlannerInfo *root, RelOptInfo *rel, StatisticExtInfo *stat,
-			  List *conditions, McvJoinData *data)
-{
-	data->mcv = statext_mcv_load(stat->statOid, stat->inherit);
-	data->cmatches = NULL;
-	data->csel = 1.0;
-
-	if (conditions != NIL)
-	{
-		data->cmatches = mcv_get_match_bitmap(root, conditions,
-											  stat->keys, stat->exprs,
-											  data->mcv, false);
-		data->csel = clauselist_selectivity(root, conditions, rel->relid,
-											JOIN_INNER, NULL);
-	}
-}
-
-static void
-mcv_join_unload(McvJoinData *data)
-{
-	/* a deserialized MCV list is a single allocation */
-	pfree(data->mcv);
-	if (data->cmatches)
-		pfree(data->cmatches);
-}
-
-/*
  * mcv_combine_extended
  *		Calculate join selectivity by combining two extended MCV lists.
  *
- * The statistics objects cover all the join clauses, conditions1 and
- * conditions2 are the baserel restrictions covered by them.
+ * The statistics objects cover all the join clauses.
  */
 Selectivity
 mcv_combine_extended(PlannerInfo *root, RelOptInfo *rel1, RelOptInfo *rel2,
 					 StatisticExtInfo *stat1, StatisticExtInfo *stat2,
-					 List *conditions1, List *conditions2, List *clauses)
+					 List *clauses)
 {
 	int			nclauses = list_length(clauses);
-	McvJoinData data1;
-	McvJoinData data2;
+	StatExtJoinCache *cache1 = statext_join_cache(root, rel1, stat1, true);
+	StatExtJoinCache *cache2 = statext_join_cache(root, rel2, stat2, true);
 	int		   *indexes1 = palloc_array(int, nclauses);
 	int		   *indexes2 = palloc_array(int, nclauses);
 	Oid		   *collations = palloc_array(Oid, nclauses);
@@ -2860,9 +2947,6 @@ mcv_combine_extended(PlannerInfo *root, RelOptInfo *rel1, RelOptInfo *rel2,
 	int			nmatches;
 	Selectivity s;
 	ListCell   *lc;
-
-	mcv_join_load(root, rel1, stat1, conditions1, &data1);
-	mcv_join_load(root, rel2, stat2, conditions2, &data2);
 
 	mcv_join_clauses_init(&jc, nclauses);
 
@@ -2899,17 +2983,17 @@ mcv_combine_extended(PlannerInfo *root, RelOptInfo *rel1, RelOptInfo *rel2,
 		indexes2[idx] = mcv_match_expression(arg2, stat2->keys, stat2->exprs,
 											 NULL);
 
-		Assert(indexes1[idx] >= 0 && indexes1[idx] < data1.mcv->ndimensions);
-		Assert(indexes2[idx] >= 0 && indexes2[idx] < data2.mcv->ndimensions);
+		Assert(indexes1[idx] >= 0 && indexes1[idx] < cache1->mcv->ndimensions);
+		Assert(indexes2[idx] >= 0 && indexes2[idx] < cache2->mcv->ndimensions);
 
 		exprs1 = lappend(exprs1, arg1);
 		exprs2 = lappend(exprs2, arg2);
 	}
 
-	mcv_join_keys_from_mcv(&keys1, data1.mcv, indexes1, collations,
-						   nclauses, data1.cmatches);
-	mcv_join_keys_from_mcv(&keys2, data2.mcv, indexes2, collations,
-						   nclauses, data2.cmatches);
+	mcv_join_keys_from_mcv(&keys1, cache1->mcv, indexes1, collations,
+						   nclauses, cache1->cmatches);
+	mcv_join_keys_from_mcv(&keys2, cache2->mcv, indexes2, collations,
+						   nclauses, cache2->cmatches);
 
 	matches1 = palloc0_array(bool, Max(keys1.ngroups, 1));
 	matches2 = palloc0_array(bool, Max(keys2.ngroups, 1));
@@ -2917,10 +3001,10 @@ mcv_combine_extended(PlannerInfo *root, RelOptInfo *rel1, RelOptInfo *rel2,
 	matchprod = mcv_join_match(&jc, &keys1, &keys2, matches1, matches2,
 							   &nmatches);
 
-	mcv_join_side(&side1, &keys1, matches1, data1.csel,
+	mcv_join_side(&side1, &keys1, matches1, cache1->csel,
 				  mcv_join_nullfrac(root, exprs1),
 				  estimate_num_groups(root, exprs1, rel1->rows, NULL, NULL));
-	mcv_join_side(&side2, &keys2, matches2, data2.csel,
+	mcv_join_side(&side2, &keys2, matches2, cache2->csel,
 				  mcv_join_nullfrac(root, exprs2),
 				  estimate_num_groups(root, exprs2, rel2->rows, NULL, NULL));
 
@@ -2936,8 +3020,6 @@ mcv_combine_extended(PlannerInfo *root, RelOptInfo *rel1, RelOptInfo *rel2,
 	pfree(collations);
 	list_free(exprs1);
 	list_free(exprs2);
-	mcv_join_unload(&data1);
-	mcv_join_unload(&data2);
 
 	return s;
 }
@@ -2952,11 +3034,11 @@ mcv_combine_extended(PlannerInfo *root, RelOptInfo *rel1, RelOptInfo *rel2,
  */
 Selectivity
 mcv_combine_simple(PlannerInfo *root, RelOptInfo *rel, StatisticExtInfo *stat,
-				   List *conditions, AttStatsSlot *sslot, double stanullfrac,
-				   double nd, Node *clause)
+				   AttStatsSlot *sslot, double stanullfrac, double nd,
+				   Node *clause)
 {
 	OpExpr	   *opexpr = castNode(OpExpr, clause);
-	McvJoinData data;
+	StatExtJoinCache *cache = statext_join_cache(root, rel, stat, true);
 	Node	   *arg;
 	List	   *exprs;
 	bool		reverse;
@@ -2981,16 +3063,14 @@ mcv_combine_simple(PlannerInfo *root, RelOptInfo *rel, StatisticExtInfo *stat,
 	Assert(statext_join_arg_relid(root, arg) == rel->relid);
 	arg = statext_join_arg_expr(root, arg);
 
-	mcv_join_load(root, rel, stat, conditions, &data);
-
 	mcv_join_clauses_init(&jc, 1);
 	mcv_join_clause_add(&jc, opexpr, reverse);
 
 	index = mcv_match_expression(arg, stat->keys, stat->exprs, NULL);
-	Assert(index >= 0 && index < data.mcv->ndimensions);
+	Assert(index >= 0 && index < cache->mcv->ndimensions);
 
-	mcv_join_keys_from_mcv(&keys1, data.mcv, &index, &opexpr->inputcollid,
-						   1, data.cmatches);
+	mcv_join_keys_from_mcv(&keys1, cache->mcv, &index, &opexpr->inputcollid,
+						   1, cache->cmatches);
 	mcv_join_keys_from_sslot(&keys2, sslot);
 
 	matches1 = palloc0_array(bool, Max(keys1.ngroups, 1));
@@ -3000,7 +3080,7 @@ mcv_combine_simple(PlannerInfo *root, RelOptInfo *rel, StatisticExtInfo *stat,
 							   &nmatches);
 
 	exprs = list_make1(arg);
-	mcv_join_side(&side1, &keys1, matches1, data.csel,
+	mcv_join_side(&side1, &keys1, matches1, cache->csel,
 				  mcv_join_nullfrac(root, exprs),
 				  estimate_num_groups(root, exprs, rel->rows, NULL, NULL));
 	mcv_join_side(&side2, &keys2, matches2, 1.0, stanullfrac, nd);
@@ -3013,7 +3093,6 @@ mcv_combine_simple(PlannerInfo *root, RelOptInfo *rel, StatisticExtInfo *stat,
 	pfree(matches1);
 	pfree(matches2);
 	list_free(exprs);
-	mcv_join_unload(&data);
 
 	return s;
 }

@@ -46,6 +46,7 @@
 #include "utils/builtins.h"
 #include "utils/datum.h"
 #include "utils/fmgroids.h"
+#include "utils/hsearch.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
@@ -2742,6 +2743,102 @@ statext_determine_join_restrictions(PlannerInfo *root, RelOptInfo *rel,
 }
 
 /*
+ * statext_join_cache
+ *		Get the per-statistics data used for join estimation.
+ *
+ * Join selectivity is estimated many times during join search, so we cache
+ * what depends only on the statistics object and its relation: the covered
+ * baserel restrictions, and with need_mcv also the deserialized MCV list,
+ * the items satisfying the restrictions and their selectivity.
+ *
+ * Callers make sure the size of the relation is already estimated, so its
+ * restrictions are final.  We still check their number, to be safe.
+ *
+ * The cache is allocated in the memory context of the statistics object, so
+ * it survives resets of temporary contexts during join search (GEQO).  Only
+ * the results are copied there.
+ */
+StatExtJoinCache *
+statext_join_cache(PlannerInfo *root, RelOptInfo *rel, StatisticExtInfo *stat,
+				   bool need_mcv)
+{
+	StatExtJoinCache *cache = stat->join_cache;
+	MemoryContext cxt = GetMemoryChunkContext(stat);
+	MemoryContext oldcxt;
+	int			nrestrictions = list_length(rel->baserestrictinfo);
+
+	Assert(stat->kind == STATS_EXT_MCV && stat->rel == rel);
+	Assert(rel->rows > 0);
+
+	if (cache != NULL && cache->nrestrictions != nrestrictions)
+	{
+		/* restrictions changed, recompute what depends on them */
+		list_free(cache->conditions);
+		if (cache->cmatches)
+			pfree(cache->cmatches);
+		cache->conditions = NIL;
+		cache->cmatches = NULL;
+		cache->csel = 1.0;
+		cache->have_conditions = false;
+		cache->have_cmatches = false;
+	}
+
+	if (cache == NULL)
+	{
+		cache = MemoryContextAllocZero(cxt, sizeof(StatExtJoinCache));
+		cache->csel = 1.0;
+		stat->join_cache = cache;
+	}
+
+	cache->nrestrictions = nrestrictions;
+
+	if (!cache->have_conditions)
+	{
+		List	   *conditions;
+
+		conditions = statext_determine_join_restrictions(root, rel, stat);
+
+		oldcxt = MemoryContextSwitchTo(cxt);
+		cache->conditions = list_copy(conditions);
+		MemoryContextSwitchTo(oldcxt);
+
+		list_free(conditions);
+		cache->have_conditions = true;
+	}
+
+	if (!need_mcv)
+		return cache;
+
+	if (cache->mcv == NULL)
+	{
+		oldcxt = MemoryContextSwitchTo(cxt);
+		cache->mcv = statext_mcv_load(stat->statOid, stat->inherit);
+		MemoryContextSwitchTo(oldcxt);
+	}
+
+	if (!cache->have_cmatches)
+	{
+		if (cache->conditions != NIL)
+		{
+			bool	   *cmatches;
+
+			cmatches = mcv_join_restrictions_bitmap(root, stat, cache->mcv,
+													cache->conditions);
+			cache->cmatches = MemoryContextAlloc(cxt,
+												 sizeof(bool) * cache->mcv->nitems);
+			memcpy(cache->cmatches, cmatches, sizeof(bool) * cache->mcv->nitems);
+			pfree(cmatches);
+
+			cache->csel = clauselist_selectivity(root, cache->conditions,
+												 rel->relid, JOIN_INNER, NULL);
+		}
+		cache->have_cmatches = true;
+	}
+
+	return cache;
+}
+
+/*
  * statext_find_matching_mcv
  *		Search for an MCV statistics object covering all the given attributes
  *		and expressions.
@@ -2752,23 +2849,20 @@ statext_determine_join_restrictions(PlannerInfo *root, RelOptInfo *rel,
  * probability), and then the smaller one, on the assumption that fewer
  * columns mean the MCV represents a larger fraction of the data.  Only
  * statistics built for the relation's inheritance mode can be loaded.
- *
- * On success, *conditions is set to the baserel restrictions covered by the
- * chosen statistics object.
  */
 static StatisticExtInfo *
 statext_find_matching_mcv(PlannerInfo *root, RelOptInfo *rel,
-						  Bitmapset *attnums, List *exprs, List **conditions)
+						  Bitmapset *attnums, List *exprs)
 {
 	bool		inh = root->simple_rte_array[rel->relid]->inh;
 	ListCell   *l;
 	StatisticExtInfo *mcv = NULL;
-	List	   *mcv_conditions = NIL;
+	int			mcv_nconditions = 0;
 
 	foreach(l, rel->statlist)
 	{
 		StatisticExtInfo *stat = (StatisticExtInfo *) lfirst(l);
-		List	   *stat_conditions;
+		int			nconditions;
 
 		if (stat->kind != STATS_EXT_MCV || stat->inherit != inh)
 			continue;
@@ -2777,20 +2871,20 @@ statext_find_matching_mcv(PlannerInfo *root, RelOptInfo *rel,
 			!stat_covers_expressions(stat, exprs, NULL))
 			continue;
 
-		stat_conditions = statext_determine_join_restrictions(root, rel, stat);
+		nconditions =
+			list_length(statext_join_cache(root, rel, stat, false)->conditions);
 
 		if (mcv == NULL ||
-			list_length(stat_conditions) > list_length(mcv_conditions) ||
-			(list_length(stat_conditions) == list_length(mcv_conditions) &&
+			nconditions > mcv_nconditions ||
+			(nconditions == mcv_nconditions &&
 			 bms_num_members(stat->keys) + list_length(stat->exprs) <
 			 bms_num_members(mcv->keys) + list_length(mcv->exprs)))
 		{
 			mcv = stat;
-			mcv_conditions = stat_conditions;
+			mcv_nconditions = nconditions;
 		}
 	}
 
-	*conditions = mcv_conditions;
 	return mcv;
 }
 
@@ -3134,20 +3228,17 @@ statext_build_join_pairs(PlannerInfo *root, List *clauses,
  *		0 or 1) of the join clauses of a pair.
  *
  * Returns NULL if there's no suitable statistics object, or if the join
- * operators might leak MCV values the user is not allowed to see.  Sets
- * *conditions to the baserel restrictions covered by the statistics.
+ * operators might leak MCV values the user is not allowed to see.
  */
 static StatisticExtInfo *
 statext_pick_join_stats(PlannerInfo *root, JoinPairInfo *info,
-						RelOptInfo *rel, List **conditions)
+						RelOptInfo *rel)
 {
 	int			relid = rel->relid;
 	ListCell   *lc;
 	Bitmapset  *attnums = NULL;
 	List	   *exprs = NIL;
 	bool		leakproof = true;
-
-	*conditions = NIL;
 
 	if (!statext_rel_has_join_mcv(root, relid))
 		return NULL;
@@ -3202,7 +3293,7 @@ statext_pick_join_stats(PlannerInfo *root, JoinPairInfo *info,
 			return NULL;
 	}
 
-	return statext_find_matching_mcv(root, rel, attnums, exprs, conditions);
+	return statext_find_matching_mcv(root, rel, attnums, exprs);
 }
 
 /*
@@ -3215,8 +3306,8 @@ statext_pick_join_stats(PlannerInfo *root, JoinPairInfo *info,
  */
 static bool
 join_selectivity_simple_mcv(PlannerInfo *root, RelOptInfo *rel,
-							StatisticExtInfo *stat, List *conditions,
-							RelOptInfo *other, Node *clause, Selectivity *sel)
+							StatisticExtInfo *stat, RelOptInfo *other,
+							Node *clause, Selectivity *sel)
 {
 	OpExpr	   *opexpr = castNode(OpExpr, clause);
 	Node	   *expr;
@@ -3248,7 +3339,7 @@ join_selectivity_simple_mcv(PlannerInfo *root, RelOptInfo *rel,
 		Form_pg_statistic stats;
 
 		stats = (Form_pg_statistic) GETSTRUCT(vardata.statsTuple);
-		*sel = mcv_combine_simple(root, rel, stat, conditions, &sslot,
+		*sel = mcv_combine_simple(root, rel, stat, &sslot,
 								  stats->stanullfrac, nd, clause);
 	}
 
@@ -3256,6 +3347,60 @@ join_selectivity_simple_mcv(PlannerInfo *root, RelOptInfo *rel,
 	ReleaseVariableStats(vardata);
 
 	return have_mcvs;
+}
+
+/*
+ * Join estimates remembered for the planner run.  The same join clauses get
+ * estimated for many join relations, and the estimate depends only on the
+ * two base relations and the clauses, so we look it up by the relations
+ * first, before doing any other work.
+ */
+typedef struct StatExtJoinMemoKey
+{
+	int			relid1;
+	int			relid2;
+} StatExtJoinMemoKey;
+
+typedef struct StatExtJoinMemoItem
+{
+	List	   *clauses;		/* the join clauses */
+	Selectivity sel;			/* the estimate, or -1 if not possible */
+} StatExtJoinMemoItem;
+
+typedef struct StatExtJoinMemo
+{
+	StatExtJoinMemoKey key;
+	List	   *items;			/* StatExtJoinMemoItem entries */
+} StatExtJoinMemo;
+
+static StatExtJoinMemo *
+statext_join_memo_lookup(PlannerInfo *root, JoinPairInfo *info)
+{
+	StatExtJoinMemoKey key;
+	bool		found;
+	StatExtJoinMemo *memo;
+
+	if (root->ext_join_memo == NULL)
+	{
+		HASHCTL		ctl;
+
+		ctl.keysize = sizeof(StatExtJoinMemoKey);
+		ctl.entrysize = sizeof(StatExtJoinMemo);
+		ctl.hcxt = GetMemoryChunkContext(root);
+		root->ext_join_memo = hash_create("extended statistics join estimates",
+										  64, &ctl,
+										  HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+
+	memset(&key, 0, sizeof(key));
+	key.relid1 = bms_next_member(info->rels, -1);
+	key.relid2 = bms_next_member(info->rels, key.relid1);
+
+	memo = hash_search(root->ext_join_memo, &key, HASH_ENTER, &found);
+	if (!found)
+		memo->items = NIL;
+
+	return memo;
 }
 
 /*
@@ -3268,14 +3413,24 @@ static Selectivity
 statext_join_estimate(PlannerInfo *root, JoinPairInfo *info,
 					  RelOptInfo *rel1, RelOptInfo *rel2)
 {
+	StatExtJoinMemo *memo = statext_join_memo_lookup(root, info);
+	StatExtJoinMemoItem *item;
 	StatisticExtInfo *stat1;
 	StatisticExtInfo *stat2;
-	List	   *conditions1;
-	List	   *conditions2;
+	MemoryContext oldcxt;
+	ListCell   *lc;
 	Selectivity sel = -1;
 
-	stat1 = statext_pick_join_stats(root, info, rel1, &conditions1);
-	stat2 = statext_pick_join_stats(root, info, rel2, &conditions2);
+	foreach(lc, memo->items)
+	{
+		item = (StatExtJoinMemoItem *) lfirst(lc);
+
+		if (equal(item->clauses, info->clauses))
+			return item->sel;
+	}
+
+	stat1 = statext_pick_join_stats(root, info, rel1);
+	stat2 = statext_pick_join_stats(root, info, rel2);
 
 	/*
 	 * A single join clause is only worth it with baserel restrictions covered
@@ -3284,24 +3439,31 @@ statext_join_estimate(PlannerInfo *root, JoinPairInfo *info,
 	 * clause, combined with the per-column statistics on the other side.
 	 */
 	if (list_length(info->clauses) == 1 &&
-		conditions1 == NIL && conditions2 == NIL)
+		(stat1 == NULL ||
+		 statext_join_cache(root, rel1, stat1, false)->conditions == NIL) &&
+		(stat2 == NULL ||
+		 statext_join_cache(root, rel2, stat2, false)->conditions == NIL))
 		sel = -1;
 	else if (stat1 && stat2)
 		sel = mcv_combine_extended(root, rel1, rel2, stat1, stat2,
-								   conditions1, conditions2, info->clauses);
+								   info->clauses);
 	else if (list_length(info->clauses) == 1 && stat1 &&
-			 join_selectivity_simple_mcv(root, rel1, stat1, conditions1, rel2,
+			 join_selectivity_simple_mcv(root, rel1, stat1, rel2,
 										 linitial(info->clauses), &sel))
 		 /* sel is set */ ;
 	else if (list_length(info->clauses) == 1 && stat2 &&
-			 join_selectivity_simple_mcv(root, rel2, stat2, conditions2, rel1,
+			 join_selectivity_simple_mcv(root, rel2, stat2, rel1,
 										 linitial(info->clauses), &sel))
 		 /* sel is set */ ;
 	else
 		sel = -1;
 
-	list_free(conditions1);
-	list_free(conditions2);
+	oldcxt = MemoryContextSwitchTo(GetMemoryChunkContext(root));
+	item = palloc_object(StatExtJoinMemoItem);
+	item->clauses = copyObject(info->clauses);
+	item->sel = sel;
+	memo->items = lappend(memo->items, item);
+	MemoryContextSwitchTo(oldcxt);
 
 	return sel;
 }

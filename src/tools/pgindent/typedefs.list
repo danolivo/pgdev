@@ -1734,7 +1734,6 @@ MaterialInstrumentation
 MaterialPath
 MaterialState
 McvJoinClauses
-McvJoinData
 McvJoinKeys
 McvJoinSide
 MdPathStr
@@ -3001,6 +3000,10 @@ StartupStatusEnum
 StatApproxReadStreamPrivate
 StatEntry
 StatExtEntry
+StatExtJoinCache
+StatExtJoinMemo
+StatExtJoinMemoItem
+StatExtJoinMemoKey
 StateFileChunk
 StatisticExtInfo
 StatsBuildData

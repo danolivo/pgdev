@@ -144,13 +144,35 @@ extern Selectivity mcv_clause_selectivity_or(PlannerInfo *root,
 /* join estimation */
 struct AttStatsSlot;
 
+/*
+ * Data cached per statistics object for join estimation, see
+ * statext_join_cache.
+ */
+typedef struct StatExtJoinCache
+{
+	int			nrestrictions;	/* number of baserel restrictions seen */
+	bool		have_conditions;	/* conditions computed? */
+	bool		have_cmatches;	/* cmatches and csel computed? */
+	List	   *conditions;		/* covered baserel restrictions */
+	MCVList    *mcv;			/* deserialized MCV list, or NULL */
+	bool	   *cmatches;		/* MCV items satisfying them, or NULL */
+	double		csel;			/* selectivity of the restrictions */
+} StatExtJoinCache;
+
 extern int	statext_join_arg_relid(PlannerInfo *root, Node *expr);
 extern int	statext_join_relids_relid(PlannerInfo *root, Relids relids);
 extern Node *statext_join_arg_expr(PlannerInfo *root, Node *expr);
+extern StatExtJoinCache *statext_join_cache(PlannerInfo *root,
+											RelOptInfo *rel,
+											StatisticExtInfo *stat,
+											bool need_mcv);
+extern bool *mcv_join_restrictions_bitmap(PlannerInfo *root,
+										  StatisticExtInfo *stat,
+										  MCVList *mcv,
+										  List *conditions);
 extern Selectivity mcv_combine_simple(PlannerInfo *root,
 									  RelOptInfo *rel,
 									  StatisticExtInfo *stat,
-									  List *conditions,
 									  struct AttStatsSlot *sslot,
 									  double stanullfrac,
 									  double nd,
@@ -160,8 +182,6 @@ extern Selectivity mcv_combine_extended(PlannerInfo *root,
 										RelOptInfo *rel2,
 										StatisticExtInfo *stat1,
 										StatisticExtInfo *stat2,
-										List *conditions1,
-										List *conditions2,
 										List *clauses);
 
 #endif							/* EXTENDED_STATS_INTERNAL_H */
