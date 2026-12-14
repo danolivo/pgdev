@@ -3206,6 +3206,59 @@ statext_pick_join_stats(PlannerInfo *root, JoinPairInfo *info,
 }
 
 /*
+ * join_selectivity_simple_mcv
+ *		Estimate a single join clause, using an extended MCV on one side and
+ *		a per-column MCV on the other side.
+ *
+ * Returns false (and leaves *sel alone) if the other side has no usable
+ * per-column statistics.
+ */
+static bool
+join_selectivity_simple_mcv(PlannerInfo *root, RelOptInfo *rel,
+							StatisticExtInfo *stat, List *conditions,
+							RelOptInfo *other, Node *clause, Selectivity *sel)
+{
+	OpExpr	   *opexpr = castNode(OpExpr, clause);
+	Node	   *expr;
+	VariableStatData vardata;
+	AttStatsSlot sslot;
+	bool		have_mcvs = false;
+	double		nd;
+	bool		isdefault;
+
+	/* the argument referencing the other relation */
+	expr = linitial(opexpr->args);
+	if (statext_join_arg_relid(root, expr) != other->relid)
+		expr = lsecond(opexpr->args);
+
+	examine_variable(root, expr, 0, &vardata);
+	nd = get_variable_numdistinct(&vardata, &isdefault);
+
+	memset(&sslot, 0, sizeof(sslot));
+
+	/* same security check as eqjoinsel, and don't mix in a default ndistinct */
+	if (!isdefault && HeapTupleIsValid(vardata.statsTuple) &&
+		statistic_proc_security_check(&vardata, get_opcode(opexpr->opno)))
+		have_mcvs = get_attstatsslot(&sslot, vardata.statsTuple,
+									 STATISTIC_KIND_MCV, InvalidOid,
+									 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS);
+
+	if (have_mcvs)
+	{
+		Form_pg_statistic stats;
+
+		stats = (Form_pg_statistic) GETSTRUCT(vardata.statsTuple);
+		*sel = mcv_combine_simple(root, rel, stat, conditions, &sslot,
+								  stats->stanullfrac, nd, clause);
+	}
+
+	free_attstatsslot(&sslot);
+	ReleaseVariableStats(vardata);
+
+	return have_mcvs;
+}
+
+/*
  * statext_join_estimate
  *		Estimate the join clauses of one pair of relations.
  *
@@ -3227,7 +3280,8 @@ statext_join_estimate(PlannerInfo *root, JoinPairInfo *info,
 	/*
 	 * A single join clause is only worth it with baserel restrictions covered
 	 * by the statistics; otherwise the per-column statistics describe it at
-	 * least as well.
+	 * least as well.  With statistics on one side only, we support a single
+	 * clause, combined with the per-column statistics on the other side.
 	 */
 	if (list_length(info->clauses) == 1 &&
 		conditions1 == NIL && conditions2 == NIL)
@@ -3235,6 +3289,14 @@ statext_join_estimate(PlannerInfo *root, JoinPairInfo *info,
 	else if (stat1 && stat2)
 		sel = mcv_combine_extended(root, rel1, rel2, stat1, stat2,
 								   conditions1, conditions2, info->clauses);
+	else if (list_length(info->clauses) == 1 && stat1 &&
+			 join_selectivity_simple_mcv(root, rel1, stat1, conditions1, rel2,
+										 linitial(info->clauses), &sel))
+		 /* sel is set */ ;
+	else if (list_length(info->clauses) == 1 && stat2 &&
+			 join_selectivity_simple_mcv(root, rel2, stat2, conditions2, rel1,
+										 linitial(info->clauses), &sel))
+		 /* sel is set */ ;
 	else
 		sel = -1;
 
@@ -3249,9 +3311,10 @@ statext_join_estimate(PlannerInfo *root, JoinPairInfo *info,
  *		Estimate join clauses using extended statistics.
  *
  * For each pair of joined relations we look for an extended MCV covering the
- * join clauses on each side, and combine the two MCVs similarly to
- * eqjoinsel_inner.  Estimated clauses are added to *estimatedclauses, the
- * rest is left for the regular estimation.
+ * join clauses on each side.  Similarly to eqjoinsel_inner, we then combine
+ * either two extended MCVs, or (with a single join clause) an extended MCV
+ * with a per-column MCV on the other side.  Estimated clauses are added to
+ * *estimatedclauses, the rest is left for the regular estimation.
  *
  * Returns 1.0 quickly when there's nothing to do, so callers don't need to
  * check anything first.

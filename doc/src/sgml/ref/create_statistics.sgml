@@ -188,7 +188,9 @@ CREATE STATISTICS [ [ IF NOT EXISTS ] <replaceable class="parameter">statistics_
    The planner can also use <literal>mcv</literal> statistics to estimate
    equality join clauses of inner and outer joins (but not semi-joins or
    anti-joins), when statistics objects on both joined tables cover all the
-   equality clauses between them.  The restrictions on the joined tables
+   equality clauses between them, or for a single equality clause, when a
+   statistics object on one table covers it and there are per-column
+   statistics on the other table.  The restrictions on the joined tables
    covered by the same statistics objects are taken into account, which helps
    when they are correlated with the join keys; a single join clause is only
    estimated this way when there are such restrictions.  This does not apply

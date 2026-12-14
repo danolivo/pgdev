@@ -2348,8 +2348,9 @@ error:
 /*
  * Join estimation using MCV lists.
  *
- * We combine the extended MCVs on both sides of the join, the same way
- * eqjoinsel_inner combines two per-column MCVs.  Restrictions on the base relations covered by an extended
+ * We combine an extended MCV on one side of the join with an extended or
+ * per-column MCV on the other side, the same way eqjoinsel_inner combines two
+ * per-column MCVs.  Restrictions on the base relations covered by an extended
  * MCV are considered too, so we estimate the conditional probability
  *
  *	P(join clauses | baserel restrictions on either side)
@@ -2569,6 +2570,28 @@ mcv_join_keys_from_mcv(McvJoinKeys *keys, MCVList *mcv, int *indexes,
 		pfree(next);
 		pfree(hashes);
 	}
+}
+
+/*
+ * The values of a per-column MCV list (unique and non-NULL) as join keys.
+ */
+static void
+mcv_join_keys_from_sslot(McvJoinKeys *keys, AttStatsSlot *sslot)
+{
+	keys->ngroups = sslot->nvalues;
+	keys->nkeys = 1;
+	keys->values = sslot->values;
+	keys->freqs = palloc_array(double, sslot->nvalues);
+	keys->mcvfreq = keys->nullfreq = 0.0;
+	keys->exact = true;
+
+	for (int i = 0; i < sslot->nvalues; i++)
+	{
+		keys->freqs[i] = sslot->numbers[i];
+		keys->mcvfreq += sslot->numbers[i];
+	}
+
+	keys->survfreq = keys->mcvfreq;
 }
 
 static void
@@ -2915,6 +2938,82 @@ mcv_combine_extended(PlannerInfo *root, RelOptInfo *rel1, RelOptInfo *rel2,
 	list_free(exprs2);
 	mcv_join_unload(&data1);
 	mcv_join_unload(&data2);
+
+	return s;
+}
+
+/*
+ * mcv_combine_simple
+ *		Calculate join selectivity by combining an extended MCV list on one
+ *		side with a per-column MCV list on the other side.
+ *
+ * Works like mcv_combine_extended, with a single join clause.  The per-column
+ * side has no restrictions considered, just like in eqjoinsel_inner.
+ */
+Selectivity
+mcv_combine_simple(PlannerInfo *root, RelOptInfo *rel, StatisticExtInfo *stat,
+				   List *conditions, AttStatsSlot *sslot, double stanullfrac,
+				   double nd, Node *clause)
+{
+	OpExpr	   *opexpr = castNode(OpExpr, clause);
+	McvJoinData data;
+	Node	   *arg;
+	List	   *exprs;
+	bool		reverse;
+	int			index;
+	bool	   *matches1,
+			   *matches2;
+	McvJoinClauses jc;
+	McvJoinKeys keys1,
+				keys2;
+	McvJoinSide side1,
+				side2;
+	double		matchprod;
+	int			nmatches;
+	Selectivity s;
+
+	/* the clause may be either (rel op other) or (other op rel) */
+	arg = linitial(opexpr->args);
+	reverse = (statext_join_arg_relid(root, arg) != rel->relid);
+	if (reverse)
+		arg = lsecond(opexpr->args);
+
+	Assert(statext_join_arg_relid(root, arg) == rel->relid);
+	arg = statext_join_arg_expr(root, arg);
+
+	mcv_join_load(root, rel, stat, conditions, &data);
+
+	mcv_join_clauses_init(&jc, 1);
+	mcv_join_clause_add(&jc, opexpr, reverse);
+
+	index = mcv_match_expression(arg, stat->keys, stat->exprs, NULL);
+	Assert(index >= 0 && index < data.mcv->ndimensions);
+
+	mcv_join_keys_from_mcv(&keys1, data.mcv, &index, &opexpr->inputcollid,
+						   1, data.cmatches);
+	mcv_join_keys_from_sslot(&keys2, sslot);
+
+	matches1 = palloc0_array(bool, Max(keys1.ngroups, 1));
+	matches2 = palloc0_array(bool, Max(keys2.ngroups, 1));
+
+	matchprod = mcv_join_match(&jc, &keys1, &keys2, matches1, matches2,
+							   &nmatches);
+
+	exprs = list_make1(arg);
+	mcv_join_side(&side1, &keys1, matches1, data.csel,
+				  mcv_join_nullfrac(root, exprs),
+				  estimate_num_groups(root, exprs, rel->rows, NULL, NULL));
+	mcv_join_side(&side2, &keys2, matches2, 1.0, stanullfrac, nd);
+
+	s = mcv_join_selectivity(matchprod, nmatches, &side1, &side2);
+
+	mcv_join_keys_free(&keys1, true);
+	mcv_join_keys_free(&keys2, false);
+	mcv_join_clauses_free(&jc);
+	pfree(matches1);
+	pfree(matches2);
+	list_free(exprs);
+	mcv_join_unload(&data);
 
 	return s;
 }

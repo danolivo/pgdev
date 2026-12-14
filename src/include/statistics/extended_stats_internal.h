@@ -142,9 +142,19 @@ extern Selectivity mcv_clause_selectivity_or(PlannerInfo *root,
 											 Selectivity *totalsel);
 
 /* join estimation */
+struct AttStatsSlot;
+
 extern int	statext_join_arg_relid(PlannerInfo *root, Node *expr);
 extern int	statext_join_relids_relid(PlannerInfo *root, Relids relids);
 extern Node *statext_join_arg_expr(PlannerInfo *root, Node *expr);
+extern Selectivity mcv_combine_simple(PlannerInfo *root,
+									  RelOptInfo *rel,
+									  StatisticExtInfo *stat,
+									  List *conditions,
+									  struct AttStatsSlot *sslot,
+									  double stanullfrac,
+									  double nd,
+									  Node *clause);
 extern Selectivity mcv_combine_extended(PlannerInfo *root,
 										RelOptInfo *rel1,
 										RelOptInfo *rel2,

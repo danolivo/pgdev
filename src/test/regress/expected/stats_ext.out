@@ -3402,7 +3402,7 @@ DROP STATISTICS join_stats_2;
 SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a + 1 = j2.a) where j1.c < 5');
  estimated | actual 
 -----------+--------
-     45000 |  50000
+     50000 |  50000
 (1 row)
 
 -- no MCV on join_test_2 (on the (a+1) expression)
@@ -3417,7 +3417,7 @@ ANALYZE join_test_2;
 SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a + 1 = j2.a) where j1.c < 5');
  estimated | actual 
 -----------+--------
-     45000 |  50000
+     50000 |  50000
 (1 row)
 
 SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a + 1 = j2.a + 1) where j1.c < 5');
